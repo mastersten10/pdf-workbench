@@ -36,6 +36,13 @@ ul.files span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 canvas{max-width:100%}
 #cv{cursor:crosshair;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,.18);margin:10px auto}
 #sig{border:1px dashed var(--mute);background:#fff;touch-action:none;border-radius:6px;cursor:crosshair}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:12px;max-height:60vh;overflow:auto}
+.th{border:2px solid var(--line);border-radius:8px;padding:6px;text-align:center;cursor:pointer;background:#fafcfd;user-select:none}
+.th.sel{border-color:var(--accent);background:#e3f0f9}
+.th .box{height:140px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.th canvas{box-shadow:0 1px 4px rgba(0,0,0,.25);transition:transform .2s;background:#fff}
+.th small{display:block;margin-top:4px;color:var(--mute)}
+.tools{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 footer{text-align:center;color:var(--mute);font-size:.85rem;padding-bottom:30px}
 </style>
 </head>
@@ -45,15 +52,14 @@ footer{text-align:center;color:var(--mute);font-size:.85rem;padding-bottom:30px}
   <p>Merge, split, rotate, annotate and compress PDFs. Files never leave your device.</p>
 </header>
 <nav id="tabs">
-  <button data-t="merge" class="on">Merge</button>
-  <button data-t="split">Split</button>
-  <button data-t="rotate">Rotate</button>
+  <button data-t="pages" class="on">Pages: split, extract, rotate</button>
+  <button data-t="merge">Merge</button>
   <button data-t="edit">Text &amp; signature</button>
   <button data-t="compress">Compress</button>
 </nav>
 <main>
 
-<section id="merge" class="on">
+<section id="merge">
   <h2>Merge PDFs</h2>
   <p class="hint">Choose two or more files, set the order, then merge.</p>
   <input type="file" id="mergeIn" accept="application/pdf" multiple>
@@ -62,29 +68,28 @@ footer{text-align:center;color:var(--mute);font-size:.85rem;padding-bottom:30px}
   <div class="status" id="mergeSt"></div>
 </section>
 
-<section id="split">
-  <h2>Split or extract pages</h2>
-  <p class="hint">Enter the pages to keep, for example <b>1-3, 5, 8-10</b>. Leave empty and choose "one file per page" to get every page separately.</p>
-  <input type="file" id="splitIn" accept="application/pdf">
-  <label for="splitRange">Pages to extract</label>
-  <input type="text" id="splitRange" placeholder="1-3, 5">
-  <label><input type="checkbox" id="splitEach"> One file per page (downloads several files)</label>
-  <button class="btn" id="splitGo">Extract and download</button>
-  <div class="status" id="splitSt"></div>
-</section>
-
-<section id="rotate">
-  <h2>Rotate pages</h2>
-  <p class="hint">Rotate all pages or only a range.</p>
-  <input type="file" id="rotIn" accept="application/pdf">
-  <div class="row">
-    <div><label for="rotAngle">Rotation</label>
-      <select id="rotAngle"><option value="90">90° clockwise</option><option value="180">180°</option><option value="270">90° counter-clockwise</option></select></div>
-    <div><label for="rotRange">Pages (empty = all)</label>
-      <input type="text" id="rotRange" placeholder="2, 4-6"></div>
+<section id="pages" class="on">
+  <h2>Pages: split, extract, rotate</h2>
+  <p class="hint">Upload a PDF to see every page. Click pages to select them, then choose an action.</p>
+  <input type="file" id="pgIn" accept="application/pdf">
+  <div class="tools">
+    <button class="btn alt" id="pgAll">Select all</button>
+    <button class="btn alt" id="pgNone">Clear selection</button>
+    <span id="pgCount" class="hint" style="margin:6px 0 0"></span>
   </div>
-  <button class="btn" id="rotGo">Rotate and download</button>
-  <div class="status" id="rotSt"></div>
+  <div class="grid" id="pgGrid"></div>
+  <div class="tools">
+    <button class="btn alt" id="pgL">Rotate left</button>
+    <button class="btn alt" id="pgR">Rotate right</button>
+    <button class="btn" id="pgDlAll" style="margin:0">Download rotated PDF</button>
+  </div>
+  <div class="tools">
+    <button class="btn" id="pgExtract" style="margin:0">Extract selected into one PDF</button>
+    <button class="btn" id="pgSplit" style="margin:0">Split into separate files</button>
+    <button class="btn alt" id="pgRemove">Remove selected pages</button>
+  </div>
+  <p class="hint" style="margin-top:10px">Split makes one file per selected page (or per page if none are selected). Rotations you set are included in every download.</p>
+  <div class="status" id="pgSt"></div>
 </section>
 
 <section id="edit">
@@ -196,36 +201,82 @@ $("mergeGo").onclick=run("mergeSt",async()=>{
   save(await out.save(),"merged.pdf");say("mergeSt","Done. Merged "+mergeFiles.length+" files.");
 });
 
-// ---------- split ----------
-$("splitGo").onclick=run("splitSt",async()=>{
-  const f=$("splitIn").files[0]; if(!f) throw new Error("Choose a PDF first.");
-  const src=await PDFDocument.load(await buf(f));
-  const n=src.getPageCount();
-  if($("splitEach").checked){
-    for(let i=0;i<n;i++){
-      const d=await PDFDocument.create();
-      d.addPage((await d.copyPages(src,[i]))[0]);
-      save(await d.save(),"page-"+(i+1)+".pdf");
-      await new Promise(r=>setTimeout(r,250));
-    }
-    say("splitSt","Done. "+n+" files downloaded.");return;
+// ---------- page thumbnails ----------
+async function thumbs(file, grid, st, onChange){
+  grid.innerHTML="";st.sel=new Set();st.rot=[];
+  const pdf=await pdfjsLib.getDocument({data:await buf(file)}).promise;
+  st.n=pdf.numPages;st.rot=Array(st.n).fill(0);st.els=[];
+  for(let i=0;i<st.n;i++){
+    const d=document.createElement("div");d.className="th";
+    d.innerHTML='<div class="box"></div><small>Page '+(i+1)+'</small>';
+    d.onclick=()=>{st.sel.has(i)?st.sel.delete(i):st.sel.add(i);d.classList.toggle("sel",st.sel.has(i));onChange&&onChange();};
+    grid.appendChild(d);st.els.push(d);
   }
-  const idx=parseRange($("splitRange").value,n);
-  if(!idx.length) throw new Error("Enter the pages to extract.");
-  const d=await PDFDocument.create();
-  (await d.copyPages(src,idx)).forEach(p=>d.addPage(p));
-  save(await d.save(),"extracted.pdf");say("splitSt","Done. "+idx.length+" pages extracted.");
-});
+  for(let i=0;i<st.n;i++){
+    const pg=await pdf.getPage(i+1),b=pg.getViewport({scale:1}),k=130/Math.max(b.width,b.height),vp=pg.getViewport({scale:k});
+    const c=document.createElement("canvas");c.width=vp.width;c.height=vp.height;
+    await pg.render({canvasContext:c.getContext("2d"),viewport:vp}).promise;
+    st.els[i].firstChild.appendChild(c);
+  }
+}
+function setSel(st,all){st.sel=new Set(all?[...Array(st.n||0).keys()]:[]);(st.els||[]).forEach((d,i)=>d.classList.toggle("sel",st.sel.has(i)));}
+const pg={};
 
-// ---------- rotate ----------
-$("rotGo").onclick=run("rotSt",async()=>{
-  const f=$("rotIn").files[0]; if(!f) throw new Error("Choose a PDF first.");
-  const doc=await PDFDocument.load(await buf(f));
-  const n=doc.getPageCount(), r=$("rotRange").value.trim();
-  const idx=r?parseRange(r,n):doc.getPageIndices();
-  const a=+$("rotAngle").value;
-  idx.forEach(i=>{const p=doc.getPage(i);p.setRotation(degrees((p.getRotation().angle+a)%360));});
-  save(await doc.save(),"rotated.pdf");say("rotSt","Done. "+idx.length+" pages rotated.");
+// ---------- pages: split / extract / rotate ----------
+let pgFile=null;
+const pgCount=()=>$("pgCount").textContent=pg.sel&&pg.sel.size?pg.sel.size+" of "+pg.n+" selected":"";
+$("pgIn").onchange=run("pgSt",async()=>{
+  pgFile=$("pgIn").files[0]; if(!pgFile) return;
+  await thumbs(pgFile,$("pgGrid"),pg,pgCount);pgCount();
+  say("pgSt",pg.n+" pages loaded. Click pages to select them.");
+});
+$("pgAll").onclick=()=>{setSel(pg,true);pgCount();};
+$("pgNone").onclick=()=>{setSel(pg,false);pgCount();};
+function pgTurn(d){
+  if(!pg.sel||!pg.sel.size) return say("pgSt","Select at least one page to rotate.",true);
+  pg.sel.forEach(i=>{pg.rot[i]=(pg.rot[i]+d+360)%360;pg.els[i].querySelector("canvas").style.transform="rotate("+pg.rot[i]+"deg)";});
+  say("pgSt","");
+}
+$("pgL").onclick=()=>pgTurn(-90);
+$("pgR").onclick=()=>pgTurn(90);
+const picked=()=>[...pg.sel].sort((a,b)=>a-b);
+async function build(src,idx){
+  const d=await PDFDocument.create();
+  const pages=await d.copyPages(src,idx);
+  pages.forEach((p,k)=>{
+    const r=pg.rot[idx[k]];
+    if(r) p.setRotation(degrees((p.getRotation().angle+r)%360));
+    d.addPage(p);
+  });
+  return d.save();
+}
+const need=()=>{if(!pgFile||!pg.n) throw new Error("Upload a PDF first.");};
+$("pgDlAll").onclick=run("pgSt",async()=>{
+  need();
+  const src=await PDFDocument.load(await buf(pgFile));
+  save(await build(src,src.getPageIndices()),"rotated.pdf");say("pgSt","Done. Full PDF downloaded with your rotations.");
+});
+$("pgExtract").onclick=run("pgSt",async()=>{
+  need();if(!pg.sel.size) throw new Error("Select the pages to extract.");
+  const src=await PDFDocument.load(await buf(pgFile));
+  save(await build(src,picked()),"extracted.pdf");say("pgSt","Done. "+pg.sel.size+" pages extracted.");
+});
+$("pgRemove").onclick=run("pgSt",async()=>{
+  need();if(!pg.sel.size) throw new Error("Select the pages to remove.");
+  const keep=[...Array(pg.n).keys()].filter(i=>!pg.sel.has(i));
+  if(!keep.length) throw new Error("You cannot remove every page.");
+  const src=await PDFDocument.load(await buf(pgFile));
+  save(await build(src,keep),"trimmed.pdf");say("pgSt","Done. Removed "+pg.sel.size+" pages.");
+});
+$("pgSplit").onclick=run("pgSt",async()=>{
+  need();
+  const idx=pg.sel.size?picked():[...Array(pg.n).keys()];
+  const src=await PDFDocument.load(await buf(pgFile));
+  for(const i of idx){
+    save(await build(src,[i]),"page-"+(i+1)+".pdf");
+    await new Promise(r=>setTimeout(r,300));
+  }
+  say("pgSt","Done. "+idx.length+" files downloaded. If some are missing, allow multiple downloads in your browser.");
 });
 
 // ---------- edit (text + signature) ----------
